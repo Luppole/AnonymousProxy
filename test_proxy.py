@@ -1,5 +1,6 @@
 """End-to-end tests: real clients, the real proxy and local servers."""
 
+import dataclasses
 import http.client
 import socket
 import ssl
@@ -39,13 +40,49 @@ def start_server() -> ThreadingHTTPServer:
     return server
 
 
+def make_config(**changes: object) -> proxy.Config:
+    config = proxy.Config(
+        host="127.0.0.1", port=0, buffer_size=4096, log_file="", log_level="INFO",
+        user_agent="TestBrowser/1.0", blocked=frozenset({"ads.test"}),
+    )
+    return dataclasses.replace(config, **changes)
+
+
+class FakeSocks(threading.Thread):
+    """A SOCKS5 server for one client. It sends every request to one local address."""
+
+    def __init__(self, target: tuple[str, int] | None) -> None:
+        super().__init__(daemon=True)
+        self.target = target
+        self.asked_for: tuple[bytes, int] | None = None
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.address = self.listener.getsockname()
+
+    def run(self) -> None:
+        client, _ = self.listener.accept()
+        with client:
+            proxy.read_exactly(client, 3)
+            client.sendall(b"\x05\x00")
+            size = proxy.read_exactly(client, 5)[4]
+            host, port = proxy.read_exactly(client, size), proxy.read_exactly(client, 2)
+            self.asked_for = (host, int.from_bytes(port, "big"))
+            if self.target is None:
+                client.sendall(b"\x05\x05\x00\x01" + bytes(6))
+                return
+            client.sendall(b"\x05\x00\x00\x01" + bytes(6))
+            with socket.create_connection(self.target) as server:
+                proxy.relay(client, server, 4096)
+
+
 class ProxyTest(unittest.TestCase):
+    config = make_config()
+
     def setUp(self) -> None:
         EchoHandler.seen.clear()
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(
-            target=proxy.serve, args=(self.listener, 4096), daemon=True
+            target=proxy.serve, args=(self.listener, self.config), daemon=True
         ).start()
         self.addCleanup(self._stop_proxy)
         self.server = start_server()
@@ -87,7 +124,7 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual((response.status, response.read()), (200, b"/page?q=1"))
         path, headers = EchoHandler.seen[0]
         self.assertEqual(path, "/page?q=1")
-        self.assertEqual(headers["user-agent"], proxy.USER_AGENT)
+        self.assertEqual(headers["user-agent"], "TestBrowser/1.0")
         self.assertEqual(headers["accept"], "text/plain")
         for name in ("x-forwarded-for", "via", "proxy-authorization"):
             self.assertNotIn(name, headers)
@@ -133,11 +170,65 @@ class ProxyTest(unittest.TestCase):
         client.request("GET", f"http://127.0.0.1:{port}/")
         self.assertEqual(client.getresponse().status, 502)
 
+    def test_blocked_hosts_give_403(self) -> None:
+        self.server.server_close()
+        client = self._client()
+        client.request("GET", "http://x.ads.test/")
+        self.assertEqual(client.getresponse().status, 403)
+
     def test_garbage_gives_400(self) -> None:
         self.server.server_close()
         with socket.create_connection(("127.0.0.1", self.port), 5) as client:
             client.sendall(b"nonsense\r\n\r\n")
             self.assertIn(b"400 Bad Request", client.recv(1024))
+
+
+class SocksTest(unittest.TestCase):
+    def test_the_socks_proxy_gets_the_name_and_passes_the_data(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            socks = FakeSocks(listener.getsockname())
+            socks.start()
+            with proxy.connect("hidden.test", 443, socks.address) as client:
+                server, _ = listener.accept()
+                with server:
+                    client.sendall(b"hello")
+                    self.assertEqual(proxy.read_exactly(server, 5), b"hello")
+                    server.sendall(b"back")
+                    self.assertEqual(proxy.read_exactly(client, 4), b"back")
+        socks.listener.close()
+        self.assertEqual(socks.asked_for, (b"hidden.test", 443))
+
+    def test_a_refusal_is_an_error(self) -> None:
+        socks = FakeSocks(None)
+        socks.start()
+        with self.assertRaisesRegex(OSError, "code 5"):
+            proxy.connect("hidden.test", 443, socks.address)
+        socks.listener.close()
+
+
+class ConfigTest(unittest.TestCase):
+    def test_settings_and_block_list(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "block.txt").write_text(
+                "# trackers\nads.test\n0.0.0.0 Track.test www.track.test\n127.0.0.1 localhost\n"
+            )
+            path = Path(folder, "config.ini")
+            path.write_text(
+                "[proxy]\nlocal_host=127.0.0.1\nlocal_port=1\nbuffer_size=1\n"
+                "socks5=127.0.0.1:9050\nblock_file=block.txt\n"
+            )
+            config = proxy.load_config(path)
+        self.assertEqual(config.upstream, ("127.0.0.1", 9050))
+        self.assertEqual(config.user_agent, proxy.DEFAULT_USER_AGENT)
+        self.assertEqual(config.blocked, {"ads.test", "track.test", "www.track.test"})
+
+    def test_the_settings_in_the_repository_load(self) -> None:
+        self.assertEqual(proxy.load_config().port, 8888)
+
+    def test_blocking_covers_subdomains_only(self) -> None:
+        blocked = frozenset({"ads.test"})
+        self.assertTrue(proxy.is_blocked("x.ADS.test.", blocked))
+        self.assertFalse(proxy.is_blocked("myads.test", blocked))
 
 
 class ParseAddressTest(unittest.TestCase):
