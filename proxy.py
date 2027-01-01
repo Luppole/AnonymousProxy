@@ -1,19 +1,26 @@
 """Local HTTP/HTTPS proxy that removes or replaces identifying request headers."""
 
+import argparse
 import configparser
 import logging
 import selectors
 import socket
+import struct
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 CONFIG_PATH = Path(__file__).with_name("config.ini")
-USER_AGENT = "AnonymizedProxy"
+# A common browser, because a name of our own would make every request stand out.
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+)
 MAX_HEAD_SIZE = 64 * 1024
 CONNECT_TIMEOUT = 10
 IDLE_TIMEOUT = 60
+SOCKS_PORT = 1080
 
 # Headers that reveal the client or that it is using a proxy.
 STRIPPED_HEADERS = frozenset(
@@ -48,6 +55,9 @@ class Config:
     buffer_size: int
     log_file: str
     log_level: str
+    user_agent: str = DEFAULT_USER_AGENT
+    upstream: tuple[str, int] | None = None
+    blocked: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -69,13 +79,45 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     with path.open(encoding="utf-8") as file:
         parser.read_file(file)
     section = parser["proxy"]
+    upstream = section.get("socks5", "").strip()
+    block_file = section.get("block_file", "").strip()
     return Config(
         host=section["local_host"],
         port=section.getint("local_port"),
         buffer_size=section.getint("buffer_size"),
         log_file=section.get("log_file", ""),
         log_level=section.get("log_level", "INFO"),
+        user_agent=section.get("user_agent", "").strip() or DEFAULT_USER_AGENT,
+        upstream=parse_address(upstream, SOCKS_PORT) if upstream else None,
+        blocked=load_block_list(path.parent / block_file) if block_file else frozenset(),
     )
+
+
+def load_block_list(path: Path) -> frozenset[str]:
+    """
+    Read the domains to refuse.
+
+    :param path: A file with one domain on each line, or in the format of a hosts file.
+    :return: The domains, in lower case.
+    """
+    domains = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        words = line.partition("#")[0].split()
+        # A hosts file puts an address first: "0.0.0.0 ads.example.com".
+        domains.update(w.lower().strip(".") for w in (words[1:] or words))
+    return frozenset(domains - {"", "localhost"})
+
+
+def is_blocked(host: str, blocked: frozenset[str]) -> bool:
+    """
+    Check a host against the block list. Blocking a domain blocks its subdomains too.
+
+    :param host: The host a client asked for.
+    :param blocked: Domains to refuse.
+    :return: Whether to refuse the request.
+    """
+    labels = host.lower().rstrip(".").split(".")
+    return any(".".join(labels[i:]) in blocked for i in range(len(labels)))
 
 
 def read_head(client: socket.socket, buffer_size: int) -> tuple[bytes, bytes]:
@@ -154,12 +196,15 @@ def resolve_target(head: RequestHead) -> tuple[str, int, str]:
     return host, port, head.target
 
 
-def build_request(head: RequestHead, path: str) -> bytes:
+def build_request(
+    head: RequestHead, path: str, user_agent: str = DEFAULT_USER_AGENT
+) -> bytes:
     """
     Rebuild a request without its identifying headers.
 
     :param head: The parsed request head.
     :param path: Path to put in the request line.
+    :param user_agent: The browser to claim to be.
     :return: Header bytes to send to the server.
     """
     lines = [f"{head.method} {path} {head.version}"]
@@ -168,7 +213,7 @@ def build_request(head: RequestHead, path: str) -> bytes:
         for name, value in head.headers
         if name.strip().lower() not in STRIPPED_HEADERS
     ]
-    lines += [f"User-Agent: {USER_AGENT}", "Connection: close"]
+    lines += [f"User-Agent: {user_agent}", "Connection: close"]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
@@ -197,6 +242,61 @@ def relay(client: socket.socket, server: socket.socket, buffer_size: int) -> Non
                 destination.shutdown(socket.SHUT_WR)
 
 
+def connect(
+    host: str, port: int, upstream: tuple[str, int] | None = None
+) -> socket.socket:
+    """
+    Connect to a server, directly or through a SOCKS5 proxy such as Tor.
+
+    The SOCKS5 proxy also looks up the host name, so your own DNS server never sees it.
+
+    :param host: Host to reach.
+    :param port: Port to reach.
+    :param upstream: Address of the SOCKS5 proxy, if there is one.
+    :return: A socket connected to the server.
+    """
+    if upstream is None:
+        return socket.create_connection((host, port), CONNECT_TIMEOUT)
+    name = host.encode("idna")
+    if len(name) > 255:
+        raise OSError("host name is too long")
+    server = socket.create_connection(upstream, CONNECT_TIMEOUT)
+    try:
+        server.sendall(b"\x05\x01\x00")  # version 5, one method: no password
+        if read_exactly(server, 2) != b"\x05\x00":
+            raise OSError("the SOCKS5 proxy wants a password")
+        server.sendall(
+            b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", port)
+        )
+        _, status, _, kind = read_exactly(server, 4)
+        if status != 0:
+            raise OSError(f"the SOCKS5 proxy could not connect (code {status})")
+        # The reply repeats an address that we don't need, but have to read past.
+        length = {1: 4, 4: 16}.get(kind) or read_exactly(server, 1)[0]
+        read_exactly(server, length + 2)
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
+def read_exactly(source: socket.socket, size: int) -> bytes:
+    """
+    Read a fixed number of bytes.
+
+    :param source: Connected socket.
+    :param size: How many bytes to read.
+    :return: The bytes.
+    """
+    data = b""
+    while len(data) < size:
+        chunk = source.recv(size - len(data))
+        if not chunk:
+            raise OSError("connection closed too early")
+        data += chunk
+    return data
+
+
 def send_error(client: socket.socket, status: str) -> None:
     """
     Tell the client that its request failed.
@@ -212,17 +312,17 @@ def send_error(client: socket.socket, status: str) -> None:
         logger.debug("Client left before the error could be sent")
 
 
-def handle_client(client: socket.socket, buffer_size: int) -> None:
+def handle_client(client: socket.socket, config: Config) -> None:
     """
     Serve one client connection.
 
     :param client: Connected client socket.
-    :param buffer_size: Bytes to read at a time.
+    :param config: The proxy settings.
     """
     with client:
         client.settimeout(IDLE_TIMEOUT)
         try:
-            raw, body = read_head(client, buffer_size)
+            raw, body = read_head(client, config.buffer_size)
             head = parse_head(raw)
             is_tunnel = head.method.upper() == "CONNECT"
             if is_tunnel:
@@ -230,7 +330,7 @@ def handle_client(client: socket.socket, buffer_size: int) -> None:
                 first_bytes = body
             else:
                 host, port, path = resolve_target(head)
-                first_bytes = build_request(head, path) + body
+                first_bytes = build_request(head, path, config.user_agent) + body
         except BadRequestError as exc:
             logger.warning("Rejected request: %s", exc)
             send_error(client, "400 Bad Request")
@@ -239,8 +339,13 @@ def handle_client(client: socket.socket, buffer_size: int) -> None:
             logger.warning("Client connection failed: %s", exc)
             return
 
+        if is_blocked(host, config.blocked):
+            logger.info("Blocked %s", host)
+            send_error(client, "403 Forbidden")
+            return
+
         try:
-            server = socket.create_connection((host, port), CONNECT_TIMEOUT)
+            server = connect(host, port, config.upstream)
         except (OSError, UnicodeError) as exc:
             logger.warning("Could not reach %s:%s: %s", host, port, exc)
             send_error(client, "502 Bad Gateway")
@@ -253,19 +358,19 @@ def handle_client(client: socket.socket, buffer_size: int) -> None:
                     client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 if first_bytes:
                     server.sendall(first_bytes)
-                relay(client, server, buffer_size)
+                relay(client, server, config.buffer_size)
             except OSError as exc:
                 logger.info("Connection to %s:%s ended early: %s", host, port, exc)
                 return
         logger.info("Finished %s %s:%s", head.method, host, port)
 
 
-def serve(listener: socket.socket, buffer_size: int) -> None:
+def serve(listener: socket.socket, config: Config) -> None:
     """
     Accept clients until the listening socket is closed.
 
     :param listener: Bound, listening socket.
-    :param buffer_size: Bytes to read at a time.
+    :param config: The proxy settings.
     """
     while True:
         try:
@@ -273,12 +378,23 @@ def serve(listener: socket.socket, buffer_size: int) -> None:
         except OSError:
             return
         threading.Thread(
-            target=handle_client, args=(client, buffer_size), daemon=True
+            target=handle_client, args=(client, config), daemon=True
         ).start()
 
 
 def _run() -> None:
-    config = load_config()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="settings file")
+    parser.add_argument("--port", type=int, help="port to listen on")
+    parser.add_argument(
+        "--socks5", metavar="HOST:PORT", help="send traffic through this proxy, such as Tor"
+    )
+    args = parser.parse_args()
+    config = load_config(args.config)
+    if args.port is not None:
+        config = replace(config, port=args.port)
+    if args.socks5:
+        config = replace(config, upstream=parse_address(args.socks5, SOCKS_PORT))
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if config.log_file:
         handlers.append(logging.FileHandler(config.log_file, encoding="utf-8"))
@@ -289,8 +405,12 @@ def _run() -> None:
     )
     with socket.create_server((config.host, config.port)) as listener:
         logger.info("Listening on %s:%s", config.host, config.port)
+        if config.upstream:
+            logger.info("Sending traffic through %s:%s", *config.upstream)
+        if config.blocked:
+            logger.info("Blocking %s domains", len(config.blocked))
         try:
-            serve(listener, config.buffer_size)
+            serve(listener, config)
         except KeyboardInterrupt:
             logger.info("Stopped")
 
