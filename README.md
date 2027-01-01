@@ -21,6 +21,14 @@ curl -x http://127.0.0.1:8888 https://example.com
 
 To use it in a browser, set `127.0.0.1` and port `8888` as the HTTP and HTTPS proxy in its network settings.
 
+### See what it does
+
+Open `http://127.0.0.1:8888` in your browser. The page shows how many requests were cleaned or blocked, which headers were hidden, and which trackers tried most often.
+
+![The status page, with counters, hidden headers and blocked domains](docs/status.png)
+
+The numbers are only in memory and start over with the proxy. The sites you visit are not recorded there, only the blocked ones.
+
 ### Settings
 
 They live in `config.ini`. Each one has a comment there.
