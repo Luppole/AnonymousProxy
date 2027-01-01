@@ -1,6 +1,6 @@
 # AnonymousProxy
 
-A small local HTTP/HTTPS proxy that removes or replaces the request headers that identify you. It uses only the Python standard library.
+A small local HTTP/HTTPS proxy that removes or replaces the request headers that identify you. It can also send your traffic through Tor and refuse trackers. It uses only the Python standard library.
 
 ## Usage
 
@@ -19,7 +19,33 @@ curl -x http://127.0.0.1:8888 http://example.com
 curl -x http://127.0.0.1:8888 https://example.com
 ```
 
-Change the address, port and logging in `config.ini`.
+To use it in a browser, set `127.0.0.1` and port `8888` as the HTTP and HTTPS proxy in its network settings.
+
+### Settings
+
+They live in `config.ini`. Each one has a comment there.
+
+| Setting | What it does |
+| --- | --- |
+| `local_host`, `local_port` | Where the proxy listens. `--port` overrides the port. |
+| `user_agent` | The browser to claim to be. Empty means a common version of Chrome. |
+| `socks5` | A SOCKS5 proxy to send everything through. `--socks5` overrides it. |
+| `block_file` | A file of domains to refuse, together with their subdomains. |
+| `log_file`, `log_level` | Where and how much to log. |
+
+### Hide your IP address with Tor
+
+Start [Tor](https://www.torproject.org/), then:
+
+```bash
+python proxy.py --socks5 127.0.0.1:9050
+```
+
+Sites then see the address of a Tor exit instead of yours, and Tor looks up the host names, so your DNS server doesn't see them.
+
+### Block trackers
+
+Save a hosts file, such as one from [StevenBlack/hosts](https://github.com/StevenBlack/hosts), next to `config.ini` and put its name in `block_file`. Blocked requests get a `403`.
 
 ## What it does
 
@@ -28,7 +54,7 @@ Change the address, port and logging in `config.ini`.
 
 ## What it doesn't do
 
-- **It doesn't hide your IP address.** It runs on your own computer, so sites still see your address.
+- **On its own, it doesn't hide your IP address.** It runs on your own computer, so sites see your address unless you use `socks5`.
 - **It can't change headers inside HTTPS.** That traffic is encrypted between your client and the site, and the proxy doesn't decrypt it.
 - **It has no password.** Keep it on `127.0.0.1`, so other computers can't use it.
 
