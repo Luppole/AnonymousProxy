@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnonymousProxy</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --back: light-dark(#fbfaf7, #171614);
+  --text: light-dark(#22201c, #ece8e1);
+  --soft: light-dark(#6a655c, #a39d92);
+  --line: light-dark(#e0dcd3, #35322d);
+  --mark: light-dark(#9a3b1f, #f0906f);
+}
+* { box-sizing: border-box }
+body {
+  margin: 0 auto; max-width: 820px; padding: 48px 24px 72px;
+  background: var(--back); color: var(--text); font: 16px/1.5 system-ui, sans-serif;
+}
+h1 { margin: 0; font-size: 28px; line-height: 1.2 }
+h2 { margin: 0 0 10px; font-size: 17px }
+p { margin: 6px 0 0; color: var(--soft) }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 24px; margin: 40px 0 }
+dt { color: var(--soft); font-size: 14px }
+dd { margin: 0; font-size: 32px; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums }
+.blocked dd { color: var(--mark) }
+.lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 40px }
+table { width: 100%; border-collapse: collapse }
+td { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere }
+td:last-child { padding-left: 16px; text-align: right; font-variant-numeric: tabular-nums }
+.note { margin-top: 48px; font-size: 14px }
+</style>
+<h1 id="state">AnonymousProxy is running</h1>
+<p id="setup"></p>
+<dl>
+  <div class="blocked"><dt>Requests blocked</dt><dd id="blocked">0</dd></div>
+  <div><dt>HTTP requests cleaned</dt><dd id="http">0</dd></div>
+  <div><dt>HTTPS tunnels</dt><dd id="tunnels">0</dd></div>
+  <div><dt>Received</dt><dd id="received">0 B</dd></div>
+</dl>
+<div class="lists">
+  <section><h2>Headers hidden</h2><table id="hidden_headers"></table></section>
+  <section><h2>Most blocked</h2><table id="blocked_domains"></table></section>
+</div>
+<p class="note">These numbers are only in memory and start over with the proxy. The sites you visit are not recorded here.</p>
+<script>
+const $ = (id) => document.getElementById(id)
+
+function size(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  for (; bytes >= 1000 && i < units.length - 1; i++) bytes /= 1000
+  return `${i && bytes < 10 ? bytes.toFixed(1) : Math.round(bytes)} ${units[i]}`
+}
+
+function lasted(seconds) {
+  const [hours, minutes] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60]
+  return hours ? `${hours} h ${minutes} min` : minutes ? `${minutes} min` : `${seconds} seconds`
+}
+
+function fill(id, rows, empty) {
+  $(id).replaceChildren(...(rows.length ? rows : [[empty, '']]).map(([name, count]) => {
+    const row = document.createElement('tr')
+    row.insertCell().textContent = name
+    row.insertCell().textContent = count.toLocaleString()
+    return row
+  }))
+}
+
+async function update() {
+  try {
+    const now = await (await fetch('/stats.json')).json()
+    $('state').textContent = 'AnonymousProxy is running'
+    $('setup').textContent = `On for ${lasted(now.seconds)}. ` +
+      (now.upstream ? `Traffic goes through ${now.upstream}. ` : 'Sites still see your IP address, because no SOCKS5 proxy is set. ') +
+      (now.block_list ? `${now.block_list.toLocaleString()} domains are on the block list.` : 'No block list is set.')
+    for (const id of ['blocked', 'http', 'tunnels']) $(id).textContent = now[id].toLocaleString()
+    $('received').textContent = size(now.received)
+    fill('hidden_headers', now.hidden_headers, 'None yet')
+    fill('blocked_domains', now.blocked_domains, 'None yet')
+  } catch {
+    $('state').textContent = 'AnonymousProxy has stopped'
+  }
+}
+update()
+setInterval(update, 2000)
+</script>
+</html>
