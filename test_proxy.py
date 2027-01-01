@@ -2,6 +2,7 @@
 
 import dataclasses
 import http.client
+import json
 import socket
 import ssl
 import subprocess
@@ -10,14 +11,16 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import proxy
+import status
 
 
 class EchoHandler(BaseHTTPRequestHandler):
     """Records each request and answers with its body, or its path."""
 
-    seen: list[tuple[str, dict[str, str]]] = []
+    seen: ClassVar[list[tuple[str, dict[str, str]]]] = []
 
     def _answer(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -181,6 +184,59 @@ class ProxyTest(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", self.port), 5) as client:
             client.sendall(b"nonsense\r\n\r\n")
             self.assertIn(b"400 Bad Request", client.recv(1024))
+
+
+    def _stats(self) -> dict:
+        client = self._client()
+        client.request("GET", "/stats.json")  # straight to the proxy, as a browser would
+        response = client.getresponse()
+        self.assertEqual(response.status, 200)
+        return json.loads(response.read())
+
+    def test_the_status_page_counts_what_happened(self) -> None:
+        address = self._start()
+        for url, headers in (
+            (f"http://{address}/private-page", {"User-Agent": "Mine", "Via": "office"}),
+            (f"http://{address}/", {"User-Agent": "Mine"}),
+            ("http://x.ADS.test/", {}),
+        ):
+            client = self._client()
+            client.request("GET", url, headers=headers)
+            client.getresponse().read()
+        stats = self._stats()
+        self.assertEqual((stats["http"], stats["blocked"], stats["tunnels"]), (2, 1, 0))
+        self.assertEqual(stats["hidden_headers"], [["user-agent", 2], ["via", 1]])
+        self.assertEqual(stats["blocked_domains"], [["x.ads.test", 1]])
+        self.assertGreater(stats["received"], 0)
+        self.assertEqual(stats["block_list"], 1)
+        self.assertNotIn("private-page", json.dumps(stats))
+        self.assertNotIn(address, json.dumps(stats))
+
+    def test_the_page_itself(self) -> None:
+        self.server.server_close()
+        for path, expected in (("/", 200), ("/?x=1", 200), ("/nothing", 404)):
+            client = self._client()
+            client.request("GET", path)
+            response = client.getresponse()
+            self.assertEqual(response.status, expected)
+            self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+            response.read()
+
+    def test_another_name_for_the_proxy_does_not_loop(self) -> None:
+        self.server.server_close()
+        client = self._client()
+        # 127.1 is the same address in a form that no list of names would catch.
+        client.request("GET", f"http://127.1:{self.port}/")
+        self.assertEqual(client.getresponse().status, 508)
+
+
+class StatsTest(unittest.TestCase):
+    def test_endless_names_do_not_fill_the_memory(self) -> None:
+        stats = status.Stats()
+        for i in range(status.MAX_BLOCKED_NAMES + 50):
+            stats.block(f"{i}.ads.test")
+        self.assertEqual(stats.snapshot()["blocked"], status.MAX_BLOCKED_NAMES + 50)
+        self.assertEqual(len(stats._blocked), status.MAX_BLOCKED_NAMES)
 
 
 class SocksTest(unittest.TestCase):
