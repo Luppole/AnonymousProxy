@@ -7,9 +7,12 @@ import selectors
 import socket
 import struct
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from status import Stats, answer
 
 CONFIG_PATH = Path(__file__).with_name("config.ini")
 # A common browser, because a name of our own would make every request stand out.
@@ -217,13 +220,43 @@ def build_request(
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
-def relay(client: socket.socket, server: socket.socket, buffer_size: int) -> None:
+def hidden_headers(head: RequestHead) -> list[str]:
+    """
+    List the headers that ``build_request`` leaves out because they identify the client.
+
+    :param head: The parsed request head.
+    :return: Their names, in lower case.
+    """
+    names = [name.strip().lower() for name, _ in head.headers]
+    return [n for n in names if n in STRIPPED_HEADERS and n != "connection"]
+
+
+def is_own_address(client: socket.socket, host: str, port: int) -> bool:
+    """
+    Check whether a request is for the proxy itself. Forwarding it would never end.
+
+    :param client: Connected client socket.
+    :param host: Host the client asked for.
+    :param port: Port the client asked for.
+    :return: Whether the proxy should answer on its own.
+    """
+    own_host, own_port = client.getsockname()[:2]
+    return port == own_port and host in {own_host, "127.0.0.1", "::1", "localhost"}
+
+
+def relay(
+    client: socket.socket,
+    server: socket.socket,
+    buffer_size: int,
+    count: Callable[[str, int], None] = lambda name, amount: None,
+) -> None:
     """
     Copy bytes both ways until both sides finish or the connection goes idle.
 
     :param client: Connected client socket.
     :param server: Connected server socket.
     :param buffer_size: Bytes to read at a time.
+    :param count: Told about every piece, as ``sent`` or ``received`` and its size.
     """
     with selectors.DefaultSelector() as selector:
         selector.register(client, selectors.EVENT_READ, server)
@@ -236,6 +269,7 @@ def relay(client: socket.socket, server: socket.socket, buffer_size: int) -> Non
                 source, destination = key.fileobj, key.data
                 data = source.recv(buffer_size)
                 if data:
+                    count("sent" if source is client else "received", len(data))
                     destination.sendall(data)
                     continue
                 selector.unregister(source)
@@ -312,12 +346,13 @@ def send_error(client: socket.socket, status: str) -> None:
         logger.debug("Client left before the error could be sent")
 
 
-def handle_client(client: socket.socket, config: Config) -> None:
+def handle_client(client: socket.socket, config: Config, stats: Stats) -> None:
     """
     Serve one client connection.
 
     :param client: Connected client socket.
     :param config: The proxy settings.
+    :param stats: Counters for the status page.
     """
     with client:
         client.settimeout(IDLE_TIMEOUT)
@@ -339,7 +374,19 @@ def handle_client(client: socket.socket, config: Config) -> None:
             logger.warning("Client connection failed: %s", exc)
             return
 
+        if not is_tunnel and is_own_address(client, host, port):
+            settings = {
+                "upstream": "{}:{}".format(*config.upstream) if config.upstream else None,
+                "block_list": len(config.blocked),
+            }
+            try:
+                client.sendall(answer(path, stats, settings))
+            except OSError:
+                logger.debug("Client left before the status page was sent")
+            return
+
         if is_blocked(host, config.blocked):
+            stats.block(host.lower().rstrip("."))
             logger.info("Blocked %s", host)
             send_error(client, "403 Forbidden")
             return
@@ -347,9 +394,21 @@ def handle_client(client: socket.socket, config: Config) -> None:
         try:
             server = connect(host, port, config.upstream)
         except (OSError, UnicodeError) as exc:
+            stats.count("failed")
             logger.warning("Could not reach %s:%s: %s", host, port, exc)
             send_error(client, "502 Bad Gateway")
             return
+
+        if not is_tunnel and server.getpeername()[:2] == client.getsockname()[:2]:
+            # Another name for our own address.
+            server.close()
+            logger.warning("Refused %s:%s, which leads back to this proxy", host, port)
+            send_error(client, "508 Loop Detected")
+            return
+
+        stats.count("tunnels" if is_tunnel else "http")
+        if not is_tunnel:
+            stats.hide(hidden_headers(head))
 
         with server:
             server.settimeout(IDLE_TIMEOUT)
@@ -358,27 +417,31 @@ def handle_client(client: socket.socket, config: Config) -> None:
                     client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 if first_bytes:
                     server.sendall(first_bytes)
-                relay(client, server, config.buffer_size)
+                relay(client, server, config.buffer_size, stats.count)
             except OSError as exc:
                 logger.info("Connection to %s:%s ended early: %s", host, port, exc)
                 return
         logger.info("Finished %s %s:%s", head.method, host, port)
 
 
-def serve(listener: socket.socket, config: Config) -> None:
+def serve(
+    listener: socket.socket, config: Config, stats: Stats | None = None
+) -> None:
     """
     Accept clients until the listening socket is closed.
 
     :param listener: Bound, listening socket.
     :param config: The proxy settings.
+    :param stats: Counters for the status page. New ones when left out.
     """
+    stats = stats or Stats()
     while True:
         try:
             client, _ = listener.accept()
         except OSError:
             return
         threading.Thread(
-            target=handle_client, args=(client, config), daemon=True
+            target=handle_client, args=(client, config, stats), daemon=True
         ).start()
 
 
@@ -405,6 +468,7 @@ def _run() -> None:
     )
     with socket.create_server((config.host, config.port)) as listener:
         logger.info("Listening on %s:%s", config.host, config.port)
+        logger.info("Status page: http://%s:%s/", config.host, config.port)
         if config.upstream:
             logger.info("Sending traffic through %s:%s", *config.upstream)
         if config.blocked:
